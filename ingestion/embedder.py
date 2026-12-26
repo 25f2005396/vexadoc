@@ -1,4 +1,4 @@
-﻿"""
+"""
 Vexadoc - Embedder
 Converts text chunks into vector embeddings using Sentence Transformers.
 
@@ -9,9 +9,14 @@ Features:
 - Input validation & error handling
 """
 
+import logging
 import os
+import threading
+
+logger = logging.getLogger("vexadoc.embedder")
 
 _model = None
+_model_lock = threading.Lock()
 
 
 def _get_model():
@@ -20,18 +25,20 @@ def _get_model():
     Deferred import prevents loading PyTorch into RAM during app startup.
     """
     global _model
-    if _model is None:
-        from sentence_transformers import SentenceTransformer
+    # Requests run in threads: without the lock, two early requests would each
+    # load their own copy of the model.
+    with _model_lock:
+        if _model is None:
+            from sentence_transformers import SentenceTransformer
 
-        model_name = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-        try:
-            print(f"Loading embedding model ({model_name}) on CPU...")
-            _model = SentenceTransformer(model_name, device="cpu")
-            print("Embedding model loaded successfully.")
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to load embedding model '{model_name}'."
-            ) from e
+            model_name = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+            try:
+                logger.info("Loading embedding model %s on CPU", model_name)
+                _model = SentenceTransformer(model_name, device="cpu")
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to load embedding model '{model_name}'."
+                ) from e
     return _model
 
 

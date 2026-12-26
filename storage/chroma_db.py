@@ -8,6 +8,10 @@ Data persists in: data/chroma_db/
 import os
 import chromadb
 from chromadb.config import Settings
+from dotenv import load_dotenv
+
+# Settings below are read at import time, so .env must be loaded first.
+load_dotenv()
 
 # ── Configuration ─────────────────────────────────────────────
 CHROMA_PATH = os.getenv("CHROMA_PATH", "data/chroma_db")
@@ -28,17 +32,15 @@ def get_client():
 
 def get_collection(client=None):
     """
-    Get or create the main Vexadoc collection.
-    Creates it automatically if it doesn't exist yet.
+    Return the shared Vexadoc collection, or get/create it on a given client.
     """
     if client is None:
-        client = get_client()
+        return collection
 
-    collection = client.get_or_create_collection(
+    return client.get_or_create_collection(
         name=COLLECTION_NAME,
         metadata={"hnsw:space": "cosine"}
     )
-    return collection
 
 
 def get_collection_stats() -> dict:

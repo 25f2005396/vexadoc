@@ -15,6 +15,8 @@ import os
 import re
 import json
 import asyncio
+import logging
+import tempfile
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
@@ -33,9 +35,11 @@ from generation.citations import build_citations
 from storage.vector_store import save_document, delete_document, list_documents
 from storage.chroma_db import get_collection_stats, get_collection
 from ingestion.loader import ingest_document
+from ingestion.parser import DocumentError
 
 load_dotenv()
 
+logger = logging.getLogger("vexadoc.api")
 router = APIRouter(tags=["Vexadoc"])
 
 # Marker that separates streamed answer text from trailing JSON metadata.
@@ -417,34 +421,47 @@ def query_stream(request: QueryRequest):
 
 
 # ── Ingest ─────────────────────────────────────────────────────
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+
+
+# A plain `def` so FastAPI runs it in a worker thread: parsing and embedding
+# are slow and would otherwise freeze every other request.
 @router.post("/ingest", response_model=IngestResponse)
-async def ingest(file: UploadFile = File(...)):
+def ingest(file: UploadFile = File(...)):
     """Upload and index a document (PDF or DOCX)."""
-    allowed = (".pdf", ".docx")
-    if not file.filename.lower().endswith(allowed):
+    # Keep only the last path part: the client controls this name.
+    file_name = re.split(r"[\\/]", file.filename or "")[-1].strip()
+    extension = os.path.splitext(file_name)[1].lower()
+    if extension not in (".pdf", ".docx"):
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type. Allowed: {allowed}"
+            detail="Unsupported file type. Please upload a PDF or DOCX file.",
         )
 
-    os.makedirs("data/raw_docs", exist_ok=True)
-    temp_path = f"data/raw_docs/{file.filename}"
+    contents = file.file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    if not contents:
+        raise HTTPException(status_code=400, detail="This file is empty.")
+    if len(contents) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(
+            status_code=413, detail=f"File must be smaller than {MAX_UPLOAD_MB} MB."
+        )
 
-    try:
-        contents = await file.read()
-        with open(temp_path, "wb") as f:
+    # A unique temp name, so simultaneous uploads cannot overwrite each other.
+    with tempfile.TemporaryDirectory(prefix="vexadoc_") as folder:
+        path = os.path.join(folder, f"upload{extension}")
+        with open(path, "wb") as f:
             f.write(contents)
-
-        result = ingest_document(temp_path, source_type="admin")
-        saved = save_document(result)
-        return saved
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-    finally:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+        try:
+            return save_document(
+                ingest_document(path, source_type="admin", file_name=file_name)
+            )
+        except DocumentError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        except Exception:
+            logger.exception("Ingestion failed for %s", file_name)
+            raise HTTPException(
+                status_code=500, detail="The document could not be processed."
+            )
 
 
 # ── List Documents ─────────────────────────────────────────────
@@ -463,5 +480,7 @@ def remove_document(document_id: str):
     """Delete a document and all its chunks from the database."""
     try:
         return delete_document(document_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Document not found.")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

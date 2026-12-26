@@ -2,22 +2,19 @@
 Vexadoc — FastAPI Entry Point
 Start with: uvicorn api.main:app --reload
 """
-import os
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import logging
+
 from dotenv import load_dotenv
 
-from api.routes import router
-
+# Modules below read settings when imported, so .env must be loaded first.
 load_dotenv()
 
+from fastapi import FastAPI  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print("🚀 Starting Vexadoc API...")
-    yield
-    print("🛑 Shutting down Vexadoc API...")
+from api.routes import router  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 
 app = FastAPI(
@@ -26,23 +23,14 @@ app = FastAPI(
     version="0.1.0",
     docs_url="/docs",
     redoc_url="/redoc",
-    lifespan=lifespan,
 )
 
-# ── Dynamic CORS configuration ────────────────────────────────
-allowed_origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-
-frontend_url = os.getenv("FRONTEND_URL")
-if frontend_url:
-    allowed_origins.append(frontend_url.rstrip("/"))
-
+# Any origin may call the API. It uses no cookies, so credentials stay off;
+# browsers do not allow combining them with a wildcard origin.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows local dev, Render, and Vercel domains
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

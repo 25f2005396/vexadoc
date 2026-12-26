@@ -12,6 +12,8 @@ Usage:
 from typing import List
 from storage.chroma_db import collection
 
+WRITE_BATCH = 1000
+
 
 def save_document(ingestion_result: dict) -> dict:
     """
@@ -42,33 +44,39 @@ def save_document(ingestion_result: dict) -> dict:
         ids.append(chunk_id)
         embeddings.append(chunk["embedding"])
         documents.append(chunk["text"])
-        metadatas.append({
+        chunk_metadata = {
             "document_id": metadata["document_id"],
             "file_name":   metadata["file_name"],
             "file_type":   metadata["file_type"],
-            "page_number": chunk["page_number"],
             "chunk_index": chunk["chunk_index"],
             "source_type": metadata["source_type"],
             "owner_id":    metadata["owner_id"],
             "uploaded_at": metadata["uploaded_at"],
-        })
+        }
+        # ChromaDB does not accept None, and DOCX files have no page numbers.
+        if chunk["page_number"] is not None:
+            chunk_metadata["page_number"] = chunk["page_number"]
+        metadatas.append(chunk_metadata)
 
-    # ── Remove previous copy if it exists ─────────────────────
+    # ── Write first, then drop leftovers from an older version, so a
+    #    failed write never loses a document that was already indexed ──
     try:
-        collection.delete(
-            where={"document_id": metadata["document_id"]}
-        )
-    except Exception as e:
-        raise RuntimeError("Failed to remove existing document from ChromaDB.") from e
+        previous = collection.get(
+            where={"document_id": metadata["document_id"]}, include=[]
+        )["ids"]
 
-    # ── Save to ChromaDB ───────────────────────────────────────
-    try:
-        collection.add(
-            ids=ids,
-            embeddings=embeddings,
-            documents=documents,
-            metadatas=metadatas
-        )
+        for i in range(0, len(ids), WRITE_BATCH):
+            batch = slice(i, i + WRITE_BATCH)
+            collection.upsert(
+                ids=ids[batch],
+                embeddings=embeddings[batch],
+                documents=documents[batch],
+                metadatas=metadatas[batch],
+            )
+
+        stale = list(set(previous) - set(ids))
+        if stale:
+            collection.delete(ids=stale)
     except Exception as e:
         raise RuntimeError("Failed to save document to ChromaDB.") from e
 
@@ -89,11 +97,17 @@ def delete_document(document_id: str) -> dict:
 
     Returns:
         Confirmation dict.
+
+    Raises:
+        KeyError: no document has this ID.
     """
     try:
-        collection.delete(
-            where={"document_id": document_id}
-        )
+        ids = collection.get(where={"document_id": document_id}, include=[])["ids"]
+        if not ids:
+            raise KeyError(document_id)
+        collection.delete(ids=ids)
+    except KeyError:
+        raise
     except Exception as e:
         raise RuntimeError(f"Failed to delete document {document_id} from ChromaDB.") from e
 
@@ -106,7 +120,7 @@ def delete_document(document_id: str) -> dict:
 def list_documents() -> List[dict]:
     """
     List all unique documents currently stored in ChromaDB.
-    Returns one entry per document, not per chunk.
+    Returns one entry per document, newest first.
     """
     if collection.count() == 0:
         return []
@@ -125,4 +139,4 @@ def list_documents() -> List[dict]:
                 "uploaded_at": meta["uploaded_at"],
             }
 
-    return list(seen.values())
+    return sorted(seen.values(), key=lambda d: d["uploaded_at"], reverse=True)

@@ -3,25 +3,29 @@ Vexadoc — Document Loader
 Orchestrates the full ingestion pipeline:
 parse → chunk → embed → return result
 
-Two ways this gets called:
-    Pattern 1 (Admin): python scripts/ingest_docs.py
-    Pattern 2 (User):  POST /api/ingest (triggered from chat UI)
-
 Usage:
     from ingestion.loader import ingest_document
     result = ingest_document("data/raw_docs/sample.pdf")
 """
 
+import logging
 import os
 import time
-import uuid
-from ingestion.parser import parse_file
-from ingestion.chunker import chunk_document
+
+from ingestion.chunker import DEFAULT_CHUNK_SIZE, DEFAULT_OVERLAP, chunk_document
 from ingestion.embedder import embed_chunks
-from ingestion.metadata import extract_metadata
+from ingestion.metadata import content_document_id, extract_metadata
+from ingestion.parser import DocumentError, parse_file
+
+logger = logging.getLogger("vexadoc.ingestion")
 
 
-def ingest_document(file_path: str, source_type: str = "admin", owner_id: str = None) -> dict:
+def ingest_document(
+    file_path: str,
+    source_type: str = "admin",
+    owner_id: str | None = None,
+    file_name: str | None = None,
+) -> dict:
     """
     Run the full ingestion pipeline for a single document.
 
@@ -29,72 +33,46 @@ def ingest_document(file_path: str, source_type: str = "admin", owner_id: str = 
         file_path:   Path to the PDF or DOCX file
         source_type: "admin" (pre-indexed) or "user" (uploaded in chat)
         owner_id:    User ID if source_type is "user", None for admin docs
+        file_name:   Original file name, if file_path is a temporary copy
 
     Returns:
         {
             "metadata": { file info + source_type + owner_id + document_id },
             "chunks":   [ { chunk_index, page_number, text, embedding } ]
         }
-    """
 
-    # ── Step 0: Validate ──────────────────────────────────────
+    Raises:
+        DocumentError: the file cannot be used; the message explains why.
+    """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found: {file_path}")
-
-    supported = (".pdf", ".docx")
-    if not file_path.lower().endswith(supported):
-        raise ValueError(f"Unsupported file type. Supported: {supported}")
-
     if source_type not in ("admin", "user"):
         raise ValueError("source_type must be 'admin' or 'user'")
-
     if source_type == "user" and not owner_id:
         raise ValueError("owner_id is required when source_type is 'user'")
 
-    # ── Start timer ───────────────────────────────────────────
     start = time.time()
+    parsed = parse_file(file_path)
 
-    try:
-        # ── Step 1: Parse ─────────────────────────────────────
-        print(f"\n[1/4] Parsing: {file_path}")
-        parsed = parse_file(file_path)
-        print(f"       → {parsed['total_pages']} page(s) found")
+    metadata = extract_metadata(file_path, parsed, file_name)
+    metadata["source_type"] = source_type
+    metadata["owner_id"] = owner_id or "admin"
+    metadata["document_id"] = content_document_id(file_path, metadata["owner_id"])
 
-        # ── Step 2: Metadata ──────────────────────────────────
-        print(f"[2/4] Extracting metadata...")
-        metadata = extract_metadata(file_path, parsed)
-        metadata["document_id"] = str(uuid.uuid4())
-        metadata["source_type"] = source_type
-        metadata["owner_id"] = owner_id or "admin"
-        print(f"       → {metadata['file_name']} ({metadata['file_size_kb']} KB)")
-        print(f"       → document_id: {metadata['document_id']}")
+    chunks = chunk_document(
+        parsed,
+        int(os.getenv("CHUNK_SIZE", DEFAULT_CHUNK_SIZE)),
+        int(os.getenv("CHUNK_OVERLAP", DEFAULT_OVERLAP)),
+    )
+    if not chunks:
+        raise DocumentError(
+            "No readable text was found in this file. It is probably a scan or "
+            "made of images; run it through OCR first, then upload it again."
+        )
 
-        # ── Step 3: Chunk ─────────────────────────────────────
-        chunk_size = int(os.getenv("CHUNK_SIZE", 500))
-        chunk_overlap = int(os.getenv("CHUNK_OVERLAP", 50))
-
-        print(f"[3/4] Chunking text (size={chunk_size}, overlap={chunk_overlap})...")
-        chunks = chunk_document(parsed, chunk_size, chunk_overlap)
-        print(f"       → {len(chunks)} chunks created")
-
-        # ── Step 4: Embed ─────────────────────────────────────
-        print(f"[4/4] Embedding chunks...")
-        chunks = embed_chunks(chunks)
-        print(f"       → Done")
-
-    except Exception as e:
-        raise RuntimeError(
-            f"Document ingestion failed: {file_path}"
-        ) from e
-
-    # ── Finish ────────────────────────────────────────────────
-    elapsed = time.time() - start
-    print(f"\nIngestion completed in {elapsed:.2f}s")
-    print(f"Document: {metadata['file_name']}")
-    print(f"Chunks:   {len(chunks)}")
-    print(f"ID:       {metadata['document_id']}\n")
-
-    return {
-        "metadata": metadata,
-        "chunks": chunks
-    }
+    chunks = embed_chunks(chunks)
+    logger.info(
+        "Ingested %s: %d pages, %d chunks in %.1fs",
+        metadata["file_name"], parsed["total_pages"], len(chunks), time.time() - start,
+    )
+    return {"metadata": metadata, "chunks": chunks}
