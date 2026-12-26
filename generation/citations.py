@@ -27,12 +27,13 @@ def group_sources(chunks: list[dict]) -> list[dict]:
             "source_number": len(groups) + 1,
             "file_name": meta.get("file_name", "Unknown"),
             "page_number": page,
-            "similarity": 0.0,
+            "similarity": chunk.get("similarity"),
             "document_id": meta.get("document_id"),
             "chunk_index": meta.get("chunk_index"),
             "chunks": [],
         })
-        source["similarity"] = max(source["similarity"], chunk.get("similarity", 0.0))
+        if chunk.get("similarity") is not None:
+            source["similarity"] = max(source["similarity"] or 0.0, chunk["similarity"])
         source["chunks"].append(chunk)
 
     for source in groups.values():

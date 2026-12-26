@@ -72,7 +72,7 @@ def fetch_all_chunks(document_id: str) -> list[dict]:
         where={"document_id": document_id}, include=["documents", "metadatas"]
     )
     chunks = [
-        {"text": text, "metadata": metadata, "similarity": 1.0}
+        {"text": text, "metadata": metadata}
         for text, metadata in zip(raw["documents"], raw["metadatas"])
     ]
     chunks.sort(key=lambda c: c["metadata"].get("chunk_index") or 0)

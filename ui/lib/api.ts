@@ -4,7 +4,9 @@
  */
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const TIMEOUT_MS = 60000; // 60 seconds for LLM responses
+const TIMEOUT_MS = 60_000;
+// The first upload also loads the embedding model, which can take a while.
+const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -19,7 +21,7 @@ export interface Citation {
   source_number: number;
   file_name: string;
   page_number: number | null;
-  similarity: number;
+  similarity: number | null;
   document_id: string | null;
   chunk_index: number | null;
 }
@@ -51,6 +53,8 @@ export interface IngestResponse {
 export interface StreamQueryMeta {
   citations: Citation[];
   answer_source: QueryResponse["answer_source"];
+  /** Set when the answer broke off before it was complete. */
+  error?: string | null;
 }
 
 export interface QueryDocumentsStreamParams {
@@ -66,9 +70,30 @@ export interface QueryDocumentsStreamParams {
 
 // ── Helper ─────────────────────────────────────────────────────
 
-async function apiFetch(url: string, options?: RequestInit): Promise<Response> {
+/** Read FastAPI's error message; validation errors arrive as a list. */
+async function readError(response: Response): Promise<string> {
+  try {
+    const { detail } = await response.json();
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail) && detail[0]?.msg) return detail[0].msg;
+  } catch {}
+  return `Request failed (${response.status}).`;
+}
+
+/** Browsers report an unreachable server only as "Failed to fetch". */
+function toReadableError(err: unknown): unknown {
+  return err instanceof TypeError
+    ? new Error("Can't reach the Vexadoc server. It may be offline or still starting up.")
+    : err;
+}
+
+async function apiFetch(
+  url: string,
+  options?: RequestInit,
+  timeoutMs: number = TIMEOUT_MS
+): Promise<Response> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(url, {
@@ -76,16 +101,14 @@ async function apiFetch(url: string, options?: RequestInit): Promise<Response> {
       signal: controller.signal,
     });
 
-    if (!response.ok) {
-      let message = "Request failed";
-      try {
-        const err = await response.json();
-        message = err.detail || message;
-      } catch {}
-      throw new Error(message);
-    }
+    if (!response.ok) throw new Error(await readError(response));
 
     return response;
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error("The server took too long to respond. Please try again.");
+    }
+    throw toReadableError(err);
   } finally {
     clearTimeout(timeout);
   }
@@ -98,7 +121,7 @@ export const STREAM_METADATA_MARKER = "\u241E__VEXADOC_STREAM_META__\u241E";
 export async function queryDocuments(
   query: string,
   history: ChatMessage[] = [],
-  top_k: number = 5,
+  top_k: number | null = null,
   mode: AnswerMode = "documents",
   document_id: string | null = null
 ): Promise<QueryResponse> {
@@ -120,7 +143,7 @@ export async function queryDocuments(
 export async function queryDocumentsStream({
   query,
   history = [],
-  topK = 5,
+  topK,
   mode = "documents",
   documentId = null,
   signal = null,
@@ -140,9 +163,13 @@ export async function queryDocumentsStream({
 
   // Idle timeout: reset on every chunk received
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   const resetIdleTimer = () => {
     if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, TIMEOUT_MS);
   };
   resetIdleTimer();
 
@@ -186,7 +213,7 @@ export async function queryDocumentsStream({
       body: JSON.stringify({
         query,
         history,
-        top_k: topK,
+        top_k: topK ?? null,
         source_type: "admin",
         mode,
         document_id: documentId,
@@ -194,14 +221,7 @@ export async function queryDocumentsStream({
       signal: controller.signal,
     });
 
-    if (!response.ok) {
-      let message = "Request failed";
-      try {
-        const err = await response.json();
-        message = err.detail || message;
-      } catch {}
-      throw new Error(message);
-    }
+    if (!response.ok) throw new Error(await readError(response));
 
     if (!response.body) {
       throw new Error("Streaming is not supported in this browser/environment.");
@@ -228,22 +248,26 @@ export async function queryDocumentsStream({
     if (onDone) {
       let citations: Citation[] = [];
       let answer_source: QueryResponse["answer_source"] = "documents";
+      // Without the closing metadata the connection was cut mid-answer.
+      let error: string | null = metadataRaw ? null : "The connection was lost.";
 
       if (metadataRaw) {
         try {
           const parsed = JSON.parse(metadataRaw);
           if (Array.isArray(parsed.citations)) citations = parsed.citations;
           if (parsed.answer_source) answer_source = parsed.answer_source;
+          if (parsed.error) error = parsed.error;
         } catch {}
       }
 
-      onDone({ citations, answer_source });
+      onDone({ citations, answer_source, error });
     }
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw err;
+    // A timeout also aborts the request; do not mistake it for the Stop button.
+    if (timedOut) {
+      throw new Error("The server took too long to respond. Please try again.");
     }
-    throw err;
+    throw toReadableError(err);
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
   }
@@ -256,7 +280,7 @@ export async function uploadDocument(file: File): Promise<IngestResponse> {
   const response = await apiFetch(`${API_BASE}/ingest`, {
     method: "POST",
     body: formData,
-  });
+  }, UPLOAD_TIMEOUT_MS);
   return response.json();
 }
 

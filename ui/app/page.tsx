@@ -6,14 +6,14 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { Sun, Moon, Menu, X, FolderOpen, Plus } from "lucide-react";
+import { Sun, Moon, Menu, X, FolderOpen } from "lucide-react";
 import Sidebar from "@/components/Sidebar";
 import ChatWindow, { Message } from "@/components/ChatWindow";
 import ChatInput from "@/components/ChatInput";
 import UploadButton from "@/components/UploadButton";
 import KnowledgeToggle from "@/components/KnowledgeToggle";
 import DocumentModal from "@/components/DocumentModal";
-import { queryDocumentsStream, checkHealth, AnswerMode, ChatMessage, Document } from "@/lib/api";
+import { queryDocumentsStream, checkHealth, listDocuments, AnswerMode, ChatMessage, Document } from "@/lib/api";
 import {
   Conversation,
   createConversation,
@@ -24,6 +24,9 @@ import {
   saveActiveConversationId,
 } from "@/lib/conversations";
 import toast from "react-hot-toast";
+
+const ACTIVE_DOCUMENT_KEY = "vexadoc:activeDocumentId";
+const HEALTH_RETRY_MS = 10_000;
 
 export default function Home() {
   // ── Conversations (persisted to localStorage) ──────────────
@@ -53,6 +56,8 @@ export default function Home() {
       const savedTheme = localStorage.getItem("vexadoc-theme");
       const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
       const shouldBeDark = savedTheme === "dark" || (savedTheme !== "light" && prefersDark);
+      // Browser-only settings can be read only after hydration.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsDarkMode(shouldBeDark);
       document.documentElement.classList.toggle("dark", shouldBeDark);
     } catch {}
@@ -71,6 +76,7 @@ export default function Home() {
 
     if (loaded.length === 0) {
       const fresh = createConversation();
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setConversations([fresh]);
       setActiveConversationId(fresh.id);
       saveActiveConversationId(fresh.id);
@@ -87,15 +93,60 @@ export default function Home() {
     setHydrated(true);
   }, []);
 
-  // ── Health check on page load ──────────────────────────────
+  // ── Health check, repeated until the backend answers ───────
   useEffect(() => {
-    checkHealth().then(setIsOnline);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+
+    const check = async () => {
+      const online = await checkHealth();
+      if (cancelled) return;
+      setIsOnline(online);
+      if (!online) timer = setTimeout(check, HEALTH_RETRY_MS);
+    };
+    check();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
+
+  // ── Restore the active document, if it still exists ────────
+  useEffect(() => {
+    if (!isOnline) return;
+    const savedId = localStorage.getItem(ACTIVE_DOCUMENT_KEY);
+    if (!savedId) return;
+
+    listDocuments()
+      .then((docs) => {
+        const doc = docs.find((d) => d.document_id === savedId);
+        if (!doc) {
+          localStorage.removeItem(ACTIVE_DOCUMENT_KEY);
+          return;
+        }
+        // Keep a document the user picked while this was loading.
+        setActiveDocumentId((current) => current ?? doc.document_id);
+        setActiveDocumentName((current) => current ?? doc.file_name);
+      })
+      .catch(() => {});
+  }, [isOnline]);
+
+  const changeActiveDocument = (id: string | null, name: string | null) => {
+    setActiveDocumentId(id);
+    setActiveDocumentName(name);
+    try {
+      if (id) localStorage.setItem(ACTIVE_DOCUMENT_KEY, id);
+      else localStorage.removeItem(ACTIVE_DOCUMENT_KEY);
+    } catch {}
+  };
 
   // ── Auto-save conversations whenever they change ───────────
   useEffect(() => {
     if (!hydrated) return;
-    saveConversations(conversations);
+    // Wait for a pause: answers change this many times per second.
+    const timer = setTimeout(() => saveConversations(conversations), 300);
+    return () => clearTimeout(timer);
   }, [conversations, hydrated]);
 
   // ── Persist which conversation is active ───────────────────
@@ -167,12 +218,13 @@ export default function Home() {
     if (abortRef.current) {
       abortRef.current.abort();
     }
-    abortRef.current = new AbortController();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-    const history: ChatMessage[] = messages.map((m) => ({
-      role: m.role as "user" | "assistant" | "system",
-      content: m.content,
-    }));
+    const history: ChatMessage[] = messages
+      .filter((m) => m.content && !m.error)
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
 
     const userMessage: Message = {
       id: crypto.randomUUID(),
@@ -223,61 +275,59 @@ export default function Home() {
       await queryDocumentsStream({
         query,
         history,
-        topK: 5,
         mode,
         documentId: activeDocumentId,
-        signal: abortRef.current.signal,
+        signal: controller.signal,
 
         onToken: (token: string) => {
           streamedContent += token;
           updateAssistantMessage({ content: streamedContent });
         },
 
-        onDone: (meta: { citations?: Message["citations"]; answer_source?: Message["answer_source"] }) => {
+        onDone: (meta) => {
           updateAssistantMessage({
             citations: meta.citations,
             answer_source: meta.answer_source,
+            error: meta.error ?? undefined,
           });
         },
       });
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
+      if (controller.signal.aborted) {
+        updateAssistantMessage({ error: "Stopped." });
         return;
       }
       updateAssistantMessage({
-        content:
-          streamedContent ||
-          (err instanceof Error
-            ? `Error: ${err.message}`
-            : "Something went wrong. Please try again."),
+        error:
+          err instanceof Error
+            ? err.message
+            : "Something went wrong. Please try again.",
       });
     } finally {
-      setIsLoading(false);
-      abortRef.current = null;
+      // A newer question may already be running; leave its state alone.
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setIsLoading(false);
+      }
     }
   };
 
   // ── Upload success ─────────────────────────────────────────
   const handleUploadSuccess = (fileName: string, documentId: string) => {
-    setActiveDocumentId(documentId);
-    setActiveDocumentName(fileName);
+    changeActiveDocument(documentId, fileName);
     toast.success(`"${fileName}" is now the active document.`);
   };
 
   // ── Document selection from manager modal ─────────────────
   const handleSelectDocument = (doc: Document) => {
-    setActiveDocumentId(doc.document_id);
-    setActiveDocumentName(doc.file_name);
+    changeActiveDocument(doc.document_id, doc.file_name);
     setIsDocModalOpen(false);
     toast.success(`Focused on "${doc.file_name}"`);
   };
 
   // ── Document deletion callback ─────────────────────────────
   const handleDocumentDeleted = (deletedId: string) => {
-    if (activeDocumentId === deletedId) {
-      setActiveDocumentId(null);
-      setActiveDocumentName(null);
-    }
+    if (activeDocumentId === deletedId) changeActiveDocument(null, null);
   };
 
   // ── Switch conversation ────────────────────────────────────
@@ -469,8 +519,7 @@ export default function Home() {
                   <button
                     type="button"
                     onClick={() => {
-                      setActiveDocumentId(null);
-                      setActiveDocumentName(null);
+                      changeActiveDocument(null, null);
                       toast.success("Active document cleared.");
                     }}
                     className="text-gray-400 hover:text-gray-600 shrink-0 ml-1"
@@ -495,6 +544,14 @@ export default function Home() {
             </div>
           </div>
         </header>
+
+        {isOnline === false && (
+          <p role="status" className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-center
+                                      text-xs text-amber-800 dark:bg-amber-950 dark:border-amber-900
+                                      dark:text-amber-200">
+            Can&apos;t reach the server. It may still be starting up; retrying automatically…
+          </p>
+        )}
 
         {/* Main chat workspace */}
         <main className="flex-1 min-h-0 px-3 py-4 sm:px-6 sm:py-6 overflow-hidden">
@@ -579,8 +636,7 @@ export default function Home() {
         activeDocumentId={activeDocumentId}
         onSelectDocument={handleSelectDocument}
         onClearActiveDocument={() => {
-          setActiveDocumentId(null);
-          setActiveDocumentName(null);
+          changeActiveDocument(null, null);
           toast.success("Active document cleared.");
         }}
         onDocumentDeleted={handleDocumentDeleted}

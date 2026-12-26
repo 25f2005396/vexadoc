@@ -37,35 +37,39 @@ function formatDate(dateStr: string): string {
 
 export default function DocumentModal({
   isOpen,
+  ...props
+}: DocumentModalProps) {
+  // Mounted only while open, so it starts fresh and reloads the list each time.
+  return isOpen ? <DocumentModalContent {...props} /> : null;
+}
+
+function DocumentModalContent({
   onClose,
   activeDocumentId,
   onSelectDocument,
   onClearActiveDocument,
   onDocumentDeleted,
-}: DocumentModalProps) {
+}: Omit<DocumentModalProps, "isOpen">) {
   const [docs, setDocs] = useState<Document[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const fetchDocs = async () => {
-    setLoading(true);
-    try {
-      const data = await listDocuments();
-      setDocs(data);
-    } catch (err) {
-      toast.error("Failed to load documents");
-    } finally {
-      setLoading(false);
-    }
-  };
+  const loadDocs = () =>
+    listDocuments()
+      .then(setDocs)
+      .catch((err) =>
+        toast.error(err instanceof Error ? err.message : "Failed to load documents")
+      )
+      .finally(() => setLoading(false));
 
   useEffect(() => {
-    if (isOpen) {
-      fetchDocs();
-    }
-  }, [isOpen]);
+    loadDocs();
+  }, []);
 
-  if (!isOpen) return null;
+  const handleRefresh = () => {
+    setLoading(true);
+    loadDocs();
+  };
 
   const handleDelete = async (doc: Document) => {
     if (!confirm(`Are you sure you want to delete "${doc.file_name}" from the database?`)) {
@@ -99,7 +103,7 @@ export default function DocumentModal({
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={fetchDocs}
+              onClick={handleRefresh}
               disabled={loading}
               className="p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors"
               title="Refresh list"

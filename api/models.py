@@ -33,7 +33,7 @@ class CitationResponse(BaseModel):
     source_number: int
     file_name: str
     page_number: Optional[int] = None
-    similarity: float
+    similarity: Optional[float] = None  # None for summaries, which do not search
     document_id: Optional[str] = None
     chunk_index: Optional[int] = None
 

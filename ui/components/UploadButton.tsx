@@ -15,10 +15,8 @@ interface UploadButtonProps {
   onUploadSuccess: (fileName: string, documentId: string) => void;
 }
 
-const ALLOWED_TYPES = [
-  "application/pdf",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-];
+// Check the extension: Windows often reports no type for .docx files.
+const ALLOWED_EXTENSIONS = /\.(pdf|docx)$/i;
 
 const MAX_SIZE = 20 * 1024 * 1024; // 20 MB
 
@@ -40,7 +38,7 @@ export default function UploadButton({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!ALLOWED_TYPES.includes(file.type)) {
+    if (!ALLOWED_EXTENSIONS.test(file.name)) {
       toast.error("Only PDF and DOCX files are allowed.");
       return;
     }
@@ -74,7 +72,6 @@ export default function UploadButton({
         onUploadSuccess(result.file_name, result.document_id);
         setUploading(false);
         setProgress(0);
-        toast.success("Document uploaded successfully.");
       }, 300);
 
     } catch (err) {

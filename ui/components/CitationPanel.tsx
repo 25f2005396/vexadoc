@@ -22,20 +22,22 @@ export default function CitationPanel({ citations }: CitationPanelProps) {
       <div className="flex flex-col gap-1.5">
         {citations.map((c) => (
           <div
-            key={`${c.file_name}-${c.page_number}`}
+            key={c.source_number}
             className="flex items-center gap-2 text-xs text-gray-600
                        bg-gray-50 rounded-lg px-3 py-2"
           >
             <span className="font-semibold text-blue-600">
               [{c.source_number}]
             </span>
-            <span className="font-medium">{c.file_name}</span>
+            <span className="font-medium truncate" title={c.file_name}>{c.file_name}</span>
             {c.page_number != null && (
-              <span className="text-gray-400">— Page {c.page_number}</span>
+              <span className="text-gray-400 shrink-0">— Page {c.page_number}</span>
             )}
-            <span className="ml-auto text-gray-400">
-              Similarity: {(c.similarity * 100).toFixed(1)}%
-            </span>
+            {c.similarity != null && (
+              <span className="ml-auto shrink-0 text-gray-400">
+                Similarity: {(c.similarity * 100).toFixed(1)}%
+              </span>
+            )}
           </div>
         ))}
       </div>

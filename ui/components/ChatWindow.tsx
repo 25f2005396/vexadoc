@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import CitationPanel from "./CitationPanel";
 import { Citation } from "@/lib/api";
 import { Copy, Check } from "lucide-react";
@@ -75,6 +76,8 @@ export interface Message {
   content: string;
   citations?: Citation[];
   answer_source?: "documents" | "ai" | "hybrid" | "not_found";
+  /** Why the answer failed or broke off. Never sent back to the model. */
+  error?: string;
 }
 
 interface ChatWindowProps {
@@ -92,12 +95,13 @@ export default function ChatWindow({ messages, isLoading }: ChatWindowProps) {
   return (
     <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div className="max-w-4xl mx-auto flex flex-col gap-6">
-        {messages.map((msg) => (
+        {messages.map((msg, index) => (
           <div key={msg.id}>
             {msg.role === "user" ? (
               <div className="flex justify-end">
                 <div className="bg-blue-600 text-white rounded-2xl rounded-tr-sm
-                                px-4 py-3 max-w-xl text-sm leading-relaxed">
+                                px-4 py-3 max-w-xl text-sm leading-relaxed
+                                whitespace-pre-wrap break-words">
                   {msg.content}
                 </div>
               </div>
@@ -128,10 +132,13 @@ export default function ChatWindow({ messages, isLoading }: ChatWindowProps) {
 
                   {/* Answer */}
                   {msg.content ? (
-                    <div className="prose prose-sm max-w-none text-gray-800">
-                      <ReactMarkdown>{msg.content}</ReactMarkdown>
+                    <div className="prose prose-sm dark:prose-invert max-w-none text-gray-800
+                                    break-words [&_table]:block [&_table]:overflow-x-auto">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {msg.content.replace(/(\S)\[Source/g, "$1 [Source")}
+                      </ReactMarkdown>
                     </div>
-                  ) : (
+                  ) : isLoading && index === messages.length - 1 ? (
                     /* Loading indicator — shown while streaming starts */
                     <div className="flex flex-col gap-1.5">
                       <p className="text-xs text-gray-400">
@@ -146,6 +153,14 @@ export default function ChatWindow({ messages, isLoading }: ChatWindowProps) {
                              style={{ animationDelay: "300ms" }} />
                       </div>
                     </div>
+                  ) : !msg.error && (
+                    <p className="text-sm text-gray-400">No answer was generated.</p>
+                  )}
+
+                  {msg.error && (
+                    <p role="alert" className="mt-2 text-sm text-red-600 dark:text-red-400">
+                      ⚠️ {msg.error}
+                    </p>
                   )}
 
                   {/* Citations */}
