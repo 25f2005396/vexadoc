@@ -31,7 +31,9 @@ Users can interact with VexaDoc through three answer modes:
 
 ### 📄 Document Processing
 
-* PDF and DOCX parsing
+* PDF and DOCX parsing, including DOCX tables
+* Clear messages for scanned, password-protected and damaged files
+* Uploading the same file again replaces it instead of duplicating it
 * Full text extraction
 * Intelligent text chunking with overlap
 * Automatic document metadata extraction
@@ -44,8 +46,9 @@ Users can interact with VexaDoc through three answer modes:
 * Token-by-token streaming responses
 * Documents / AI / Hybrid answer modes
 * Automatic document summarization
-* Structured document summaries
-* Source citations with document and page information
+* Structured document summaries, sampled evenly from long documents
+* Automatic fallback model when the main model is rate-limited
+* Source citations with document and page information, listing only the sources an answer uses
 * Prompt-based grounding and answer control
 
 > **Note:** The default model is **GPT-OSS 120B** (`openai/gpt-oss-120b`) hosted on Groq. The model is configurable via the `LLM_MODEL` environment variable, so you can switch to any Groq-supported model without changing code.
@@ -118,7 +121,7 @@ Users can interact with VexaDoc through three answer modes:
 | **LLM**               | GPT-OSS 120B (`openai/gpt-oss-120b`) via Groq |
 | **Embeddings**        | Sentence Transformers — `all-MiniLM-L6-v2`    |
 | **Vector Database**   | ChromaDB                                      |
-| **Backend**           | Python 3.10+, FastAPI, Uvicorn                |
+| **Backend**           | Python 3.11+, FastAPI, Uvicorn                |
 | **Frontend**          | Next.js 16, React 19, TypeScript              |
 | **Styling**           | Tailwind CSS v4                               |
 | **Document Parsing**  | PyMuPDF, python-docx                          |
@@ -148,6 +151,7 @@ vexadoc/
 │   └── loader.py
 │
 ├── retrieval/
+│   ├── query.py
 │   ├── retriever.py
 │   └── search.py
 │
@@ -161,18 +165,16 @@ vexadoc/
 │   └── vector_store.py
 │
 ├── tests/
-│   └── test_phase1.py
+│   ├── conftest.py
+│   ├── test_ingestion.py
+│   ├── test_answers.py
+│   └── test_llm.py
 │
 ├── scripts/
-│   └── setup_db.py
-│
-├── docker/
-│   ├── Dockerfile
-│   └── docker-compose.yml
+│   ├── try_search.py
+│   └── try_generation.py
 │
 ├── data/
-│   ├── raw_docs/
-│   ├── processed/
 │   └── chroma_db/
 │
 ├── ui/
@@ -200,6 +202,8 @@ vexadoc/
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
+├── requirements-dev.txt
+├── pytest.ini
 └── README.md
 ```
 
@@ -254,7 +258,7 @@ Source Citations
 
 ### Prerequisites
 
-* Python 3.10+
+* Python 3.11+
 * Node.js **20.9+**
 * npm
 * Groq API key
@@ -301,6 +305,20 @@ LLM_MODEL=openai/gpt-oss-120b
 LLM_MAX_TOKENS=2048
 ```
 
+Optional settings:
+
+| Variable                | Default              | Purpose                                                          |
+| ----------------------- | -------------------- | ---------------------------------------------------------------- |
+| `LLM_FALLBACK_MODEL`    | `openai/gpt-oss-20b` | Used when the main model is rate-limited; leave empty to disable |
+| `LLM_REASONING_EFFORT`  | `low`                | `low`, `medium` or `high`, for gpt-oss models                    |
+| `LLM_MAX_CONTEXT_CHARS` | `14000`              | Document text per request; raise it on a paid Groq plan          |
+| `RETRIEVAL_TOP_K`       | `8`                  | Passages given to the model                                      |
+| `CHUNK_SIZE`            | `180`                | Words per chunk; the embedding model reads about 180             |
+| `CHUNK_OVERLAP`         | `30`                 | Words repeated between neighbouring chunks                       |
+| `MAX_UPLOAD_MB`         | `20`                 | Upload size limit                                                |
+
+> Chunk settings apply to new uploads. Upload older documents again to benefit from them.
+
 Start the API:
 
 ```bash
@@ -332,6 +350,17 @@ Frontend:
 ```text
 http://localhost:3000
 ```
+
+---
+
+## 🧪 Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests use a temporary database and never call the LLM provider.
 
 ---
 
@@ -439,6 +468,7 @@ For a persistent enterprise deployment, VexaDoc will migrate document and vector
 * Mobile responsive UI
 * Keyboard shortcuts
 * Render / Vercel deployment configuration
+* Automated backend tests
 
 ## 🔜 Enterprise Roadmap
 
@@ -453,7 +483,7 @@ For a persistent enterprise deployment, VexaDoc will migrate document and vector
 * Cross-encoder reranking
 * Retrieval evaluation framework
 * RAG quality benchmarks
-* Automated testing
+* OCR for scanned documents
 * CI/CD pipeline
 * Docker-based deployment
 * Observability and monitoring

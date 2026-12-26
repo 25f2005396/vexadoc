@@ -1,3 +1,4 @@
+"""Manual check against your own documents. Run from the project root: python -m scripts.try_generation"""
 from retrieval.search import search
 from generation.prompt import build_prompt
 from generation.llm import generate

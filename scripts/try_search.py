@@ -1,3 +1,4 @@
+"""Manual check against your own documents. Run from the project root: python -m scripts.try_search"""
 from retrieval.search import search
 
 results = search("what is this document about?")
