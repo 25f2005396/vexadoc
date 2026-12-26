@@ -12,7 +12,7 @@ load_dotenv()
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
-from api.routes import router  # noqa: E402
+from api.routes import VERSION, router  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -20,7 +20,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 app = FastAPI(
     title="Vexadoc",
     description="Ask anything. Know everything. — Enterprise RAG Platform",
-    version="0.1.0",
+    version=VERSION,
     docs_url="/docs",
     redoc_url="/redoc",
 )
@@ -43,7 +43,7 @@ def root():
     return {
         "name":    "Vexadoc",
         "tagline": "Ask anything. Know everything.",
-        "version": "0.1.0",
+        "version": VERSION,
         "status":  "running",
         "docs":    "/docs",
     }

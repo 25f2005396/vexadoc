@@ -1,70 +1,67 @@
 """
 Vexadoc — Citations
-Extracts source references from retrieved chunks.
+One numbering for everything: the [Source N] the model sees in the prompt is
+the same N shown in the Sources panel.
 """
 
-from typing import List
+import re
+
+# Matches [Source 2], [Source 1, 3], [Sources 1 and 3], [Source 1, Source 3]
+_CITATION = re.compile(r"\[\s*sources?\b([^\]\[]*)\]", re.IGNORECASE)
 
 
-def build_citations(chunks: List[dict]) -> List[dict]:
+def group_sources(chunks: list[dict]) -> list[dict]:
     """
-    Build a clean list of citations from retrieved chunks.
-    Sorted by similarity — most relevant source listed first.
-
-    Args:
-        chunks: List of chunk dicts from retrieval
-
-    Returns:
-        List of citation dicts sorted by similarity
+    Group chunks from the same page of the same document into one numbered
+    source, in the order the chunks are ranked.
     """
-    citations = []
-    seen = set()
+    groups: dict[tuple, dict] = {}
 
-    for i, chunk in enumerate(chunks):
-        meta = chunk.get("metadata", {})
-        file_name = meta.get("file_name", "Unknown")
-        page_number = meta.get("page_number", "?")
-        similarity = chunk.get("similarity", 0)
+    for chunk in chunks:
+        meta = chunk.get("metadata") or {}
+        # DOCX files have no page numbers; older uploads stored a fake "1".
+        page = meta.get("page_number") if meta.get("file_type") != "docx" else None
+        key = (meta.get("document_id") or meta.get("file_name"), page)
 
-        key = f"{file_name}_page_{page_number}"
-        if key not in seen:
-            seen.add(key)
-            citations.append({
-                "source_number": i + 1,
-                "file_name":     file_name,
-                "page_number":   page_number,
-                "similarity":    similarity,
-                "document_id":   meta.get("document_id", ""),
-                "chunk_index":   meta.get("chunk_index", 0),
-            })
+        source = groups.setdefault(key, {
+            "source_number": len(groups) + 1,
+            "file_name": meta.get("file_name", "Unknown"),
+            "page_number": page,
+            "similarity": 0.0,
+            "document_id": meta.get("document_id"),
+            "chunk_index": meta.get("chunk_index"),
+            "chunks": [],
+        })
+        source["similarity"] = max(source["similarity"], chunk.get("similarity", 0.0))
+        source["chunks"].append(chunk)
 
-    # ── Sort by similarity descending ─────────────────────────
-    citations.sort(key=lambda c: c["similarity"], reverse=True)
-
-    # ── Reassign source numbers after sorting ──────────────────
-    for i, citation in enumerate(citations):
-        citation["source_number"] = i + 1
-
-    return citations
+    for source in groups.values():
+        source["chunks"].sort(key=lambda c: (c.get("metadata") or {}).get("chunk_index") or 0)
+    return list(groups.values())
 
 
-def format_citations(citations: List[dict]) -> str:
-    """
-    Format citations as a readable string.
-    Most relevant source is listed first.
+def build_citations(chunks: list[dict]) -> list[dict]:
+    """Citations for all given chunks, numbered as in the prompt."""
+    return [
+        {k: v for k, v in source.items() if k != "chunks"}
+        for source in group_sources(chunks)
+    ]
 
-    Returns:
-        [Source 1] sample.pdf — Page 3 (similarity: 0.261)
-        [Source 2] report.pdf — Page 7 (similarity: 0.183)
-    """
+
+def cited_only(answer: str, citations: list[dict]) -> list[dict]:
+    """Keep only the sources the answer actually refers to."""
+    used = {
+        int(n) for group in _CITATION.findall(answer) for n in re.findall(r"\d+", group)
+    }
+    return [c for c in citations if c["source_number"] in used]
+
+
+def format_citations(citations: list[dict]) -> str:
+    """Format citations as readable lines: [Source 1] sample.pdf — Page 3"""
     if not citations:
         return "No sources found."
-
-    lines = []
-    for c in citations:
-        lines.append(
-            f"[Source {c['source_number']}] "
-            f"{c['file_name']} — Page {c['page_number']} "
-            f"(similarity: {c['similarity']:.3f})"
-        )
-    return "\n".join(lines)
+    return "\n".join(
+        f"[Source {c['source_number']}] {c['file_name']}"
+        + (f" — Page {c['page_number']}" if c["page_number"] is not None else "")
+        for c in citations
+    )

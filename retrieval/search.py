@@ -27,7 +27,7 @@ def _default_top_k(top_k: Optional[int] = None) -> int:
     """Return top_k from argument or fall back to .env value."""
     if top_k is not None:
         return top_k
-    return int(os.getenv("RETRIEVAL_TOP_K", "5"))
+    return int(os.getenv("RETRIEVAL_TOP_K", "8"))
 
 
 # ── Search Functions ───────────────────────────────────────────

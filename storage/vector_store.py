@@ -136,6 +136,7 @@ def list_documents() -> List[dict]:
                 "file_name":   meta["file_name"],
                 "file_type":   meta["file_type"],
                 "source_type": meta["source_type"],
+                "owner_id":    meta["owner_id"],
                 "uploaded_at": meta["uploaded_at"],
             }
 

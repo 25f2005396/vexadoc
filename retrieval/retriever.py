@@ -23,18 +23,22 @@ import math
 import re
 from collections import Counter
 
+from dotenv import load_dotenv
+
 from ingestion.embedder import embed_text
 from storage.chroma_db import get_collection
 
 
 # ── Retrieval Configuration ────────────────────────────────────
 
+load_dotenv()
+
 MIN_SIMILARITY = float(os.getenv("MIN_SIMILARITY", "0.15"))
 
 # Fetch more vector candidates than the final top_k because hybrid fusion
 # needs a larger candidate pool to compare semantic and keyword results.
 CANDIDATE_MULTIPLIER = int(os.getenv("RETRIEVAL_CANDIDATE_MULTIPLIER", "4"))
-MIN_CANDIDATES = int(os.getenv("RETRIEVAL_MIN_CANDIDATES", "20"))
+MIN_CANDIDATES = int(os.getenv("RETRIEVAL_MIN_CANDIDATES", "60"))
 
 # Standard RRF constant. Higher values make rank differences less aggressive.
 RRF_K = int(os.getenv("RRF_K", "60"))
@@ -44,17 +48,35 @@ BM25_K1 = float(os.getenv("BM25_K1", "1.5"))
 BM25_B = float(os.getenv("BM25_B", "0.75"))
 
 
+# Words so common that matching them says nothing about relevance.
+_STOPWORDS = frozenset(
+    """a an and any are as at be been but by can could did do does for from get had has have how
+    i if in into is it its me my no not of on or our please should so tell than that the their
+    them then there these they this those to us was we were what when where which who whom whose
+    why will with would you your""".split()
+)
+
+# Words, keeping codes such as SEC-88, 4.2 or HR_217 together.
+_TOKEN = re.compile(r"[^\W_]+(?:[-./_][^\W_]+)*")
+
+
 def _tokenize(text: str) -> list[str]:
     """
-    Convert text into lowercase searchable tokens.
+    Convert text into lowercase searchable tokens, in any language.
 
-    Keeps letters and numbers, so values like policy IDs, dates,
-    product codes, and technical terms still participate in matching.
+    Codes are indexed whole and in parts, so "SEC-88" matches both "SEC-88"
+    and "SEC 88". A plural "s" is removed so "engineers" matches "engineer".
     """
-    if not text:
-        return []
-
-    return re.findall(r"[a-zA-Z0-9_./-]+", text.lower())
+    tokens = []
+    for match in _TOKEN.findall((text or "").lower()):
+        parts = re.split(r"[-./_]", match)
+        for token in ([match, *parts] if len(parts) > 1 else parts):
+            if token in _STOPWORDS:
+                continue
+            if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+                token = token[:-1]
+            tokens.append(token)
+    return tokens
 
 
 def _build_where_filter(
@@ -206,10 +228,10 @@ def _get_dense_candidates(
             continue
 
         candidates.append({
+            "id": results["ids"][0][index],
             "text": text,
             "metadata": metadatas[index] or {},
             "similarity": similarity,
-            "dense_rank": index + 1,
         })
 
     return candidates
@@ -244,11 +266,16 @@ def _get_lexical_candidates(
     if not documents:
         return []
 
-    scores = _bm25_scores(query, documents)
+    # Include the file name, so "Teja resume" finds chunks of Teja_Resume.docx.
+    scores = _bm25_scores(query, [
+        f"{(metadatas[index] or {}).get('file_name', '')} {text}"
+        for index, text in enumerate(documents)
+    ])
 
     ranked = sorted(
         [
             {
+                "id": raw["ids"][index],
                 "text": text,
                 "metadata": metadatas[index] or {},
                 "bm25_score": scores[index],
@@ -261,27 +288,11 @@ def _get_lexical_candidates(
         reverse=True,
     )
 
-    for rank, item in enumerate(ranked, start=1):
-        item["lexical_rank"] = rank
-
-    return ranked[:candidate_count]
-
-
-def _chunk_identity(chunk: dict) -> str:
-    """
-    Generate a stable identity for merging vector and lexical candidates.
-
-    chunk_index + document_id is preferred because the same text may appear
-    in multiple chunks/documents. Fall back to text if older metadata lacks IDs.
-    """
-    metadata = chunk.get("metadata") or {}
-    document_id = metadata.get("document_id", "")
-    chunk_index = metadata.get("chunk_index", "")
-
-    if document_id or chunk_index != "":
-        return f"{document_id}::{chunk_index}"
-
-    return chunk.get("text", "")
+    # Drop copies before the cut-off, so they cannot use up all the places.
+    distinct: dict[str, dict] = {}
+    for item in ranked:
+        distinct.setdefault(" ".join(item["text"].split()).lower(), item)
+    return list(distinct.values())[:candidate_count]
 
 
 def _fuse_candidates(
@@ -292,63 +303,50 @@ def _fuse_candidates(
     """
     Merge dense and lexical rankings using Reciprocal Rank Fusion (RRF).
 
-    The final `similarity` remains the dense semantic similarity when it
-    exists, so existing citation UI continues to work correctly.
+    Chunks with the same text are merged too: a file that was uploaded several
+    times would otherwise fill every result with copies of one passage.
     """
-    merged = {}
+    merged: dict[str, dict] = {}
 
-    for candidate in dense_candidates:
-        key = _chunk_identity(candidate)
+    for rank_name, candidates in (
+        ("dense_rank", dense_candidates),
+        ("lexical_rank", lexical_candidates),
+    ):
+        counted = set()
+        for candidate in candidates:
+            key = " ".join(candidate["text"].split()).lower()
+            if key in counted:
+                continue
+            counted.add(key)
 
-        merged[key] = {
-            "text": candidate["text"],
-            "metadata": candidate["metadata"],
-            "similarity": candidate["similarity"],
-            "dense_rank": candidate["dense_rank"],
-            "lexical_rank": None,
-            "bm25_score": 0.0,
-            "hybrid_score": _rrf_score(candidate["dense_rank"]),
-        }
-
-    for candidate in lexical_candidates:
-        key = _chunk_identity(candidate)
-
-        if key not in merged:
-            merged[key] = {
+            item = merged.setdefault(key, {
+                "id": candidate["id"],
                 "text": candidate["text"],
                 "metadata": candidate["metadata"],
-                # A lexical-only result has no true vector similarity.
-                # Use 0.0 rather than inventing a semantic score.
-                "similarity": 0.0,
-                "dense_rank": None,
-                "lexical_rank": candidate["lexical_rank"],
-                "bm25_score": candidate["bm25_score"],
-                "hybrid_score": _rrf_score(candidate["lexical_rank"]),
-            }
-        else:
-            merged[key]["lexical_rank"] = candidate["lexical_rank"]
-            merged[key]["bm25_score"] = candidate["bm25_score"]
-            merged[key]["hybrid_score"] += _rrf_score(candidate["lexical_rank"])
+                "similarity": candidate.get("similarity"),
+                "hybrid_score": 0.0,
+            })
+            # Rank among distinct passages, so copies cannot push others down.
+            item["hybrid_score"] += _rrf_score(len(counted))
 
     ranked = sorted(
         merged.values(),
-        key=lambda item: (
-            item["hybrid_score"],
-            item["similarity"],
-            item["bm25_score"],
-        ),
+        key=lambda item: (item["hybrid_score"], item["similarity"] or 0.0),
         reverse=True,
     )
+    return ranked[:top_k]
 
-    # Return only the fields the rest of your Vexadoc app expects.
-    return [
-        {
-            "text": item["text"],
-            "metadata": item["metadata"],
-            "similarity": item["similarity"],
-        }
-        for item in ranked[:top_k]
-    ]
+
+def _add_missing_similarities(collection, query_embedding, results: list[dict]) -> None:
+    """Keyword-only results have no similarity yet; compute the real one."""
+    missing = {r["id"]: r for r in results if r["similarity"] is None}
+    if not missing:
+        return
+    stored = collection.get(ids=list(missing), include=["embeddings"])
+    for chunk_id, embedding in zip(stored["ids"], stored["embeddings"]):
+        # Embeddings are normalized, so the dot product is the cosine similarity.
+        dot = sum(float(a) * float(b) for a, b in zip(query_embedding, embedding))
+        missing[chunk_id]["similarity"] = _safe_similarity(1 - dot)
 
 
 def retrieve(
@@ -372,12 +370,12 @@ def retrieve(
         List of chunks containing:
         - text
         - metadata
-        - similarity (semantic similarity when available)
+        - similarity
     """
     if not query or not query.strip():
         raise ValueError("Query cannot be empty.")
 
-    top_k = top_k or int(os.getenv("RETRIEVAL_TOP_K", "5"))
+    top_k = top_k or int(os.getenv("RETRIEVAL_TOP_K", "8"))
     top_k = max(1, top_k)
 
     candidate_count = max(top_k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES)
@@ -411,11 +409,11 @@ def retrieve(
         if not dense_candidates and not lexical_candidates:
             return []
 
-        return _fuse_candidates(
-            dense_candidates=dense_candidates,
-            lexical_candidates=lexical_candidates,
-            top_k=top_k,
-        )
+        results = _fuse_candidates(dense_candidates, lexical_candidates, top_k)
+        _add_missing_similarities(collection, query_embedding, results)
+        return [
+            {key: r[key] for key in ("text", "metadata", "similarity")} for r in results
+        ]
 
     except Exception as e:
         raise RuntimeError("Hybrid ChromaDB search failed.") from e

@@ -15,12 +15,12 @@ class ChatMessage(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    query: str
+    query: str = Field(max_length=8000)
     history: Optional[List[ChatMessage]] = Field(
         default_factory=list,
         description="Previous conversation messages for context"
     )
-    top_k: Optional[int] = 5
+    top_k: Optional[int] = Field(default=None, ge=1, le=20)
     source_type: Optional[str] = "admin"
     owner_id: Optional[str] = None
     mode: Literal["documents", "ai", "hybrid"] = "documents"
@@ -71,4 +71,6 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     provider: str
+    model: str
+    llm_configured: bool
     collection_stats: dict
